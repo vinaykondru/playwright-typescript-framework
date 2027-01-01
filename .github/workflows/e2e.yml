@@ -1,0 +1,133 @@
+name: E2E tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '30 20 * * *' # 02:00 IST, every night
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Which tests to run
+        type: choice
+        options: [all, smoke, regression]
+        default: all
+      base_url:
+        description: URL to test (empty = the BASE_URL variable, or the default site)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BASE_URL: ${{ inputs.base_url || vars.BASE_URL }}
+  TEST_USER_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+
+jobs:
+  quality:
+    name: Types, lint, format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-playwright
+      - run: npm run check
+
+  smoke:
+    name: Smoke (${{ matrix.project }})
+    needs: quality
+    if: inputs.suite != 'regression'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { project: chromium, browser: chromium }
+          - { project: firefox, browser: firefox }
+          - { project: webkit, browser: webkit }
+          - { project: mobile-chrome, browser: chromium }
+          - { project: mobile-safari, browser: webkit }
+    env:
+      BLOB_NAME: smoke-${{ matrix.project }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-playwright
+        with:
+          browser: ${{ matrix.browser }}
+      - run: npm run test:smoke -- --project=${{ matrix.project }}
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: blob-${{ env.BLOB_NAME }}
+          path: blob-report
+          retention-days: 1
+
+  regression:
+    name: Regression (${{ matrix.project }}, ${{ matrix.shard }}/2)
+    needs: [quality, smoke]
+    # Runs when smoke passed, or was skipped because only regression was requested.
+    if: >-
+      ${{ !cancelled()
+      && inputs.suite != 'smoke'
+      && needs.quality.result == 'success'
+      && contains(fromJSON('["success", "skipped"]'), needs.smoke.result) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [chromium, firefox, webkit]
+        shard: [1, 2]
+    env:
+      BLOB_NAME: regression-${{ matrix.project }}-${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-playwright
+        with:
+          browser: ${{ matrix.project }}
+      - run: npm run test:regression -- --project=${{ matrix.project }} --shard=${{ matrix.shard }}/2
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: blob-${{ env.BLOB_NAME }}
+          path: blob-report
+          retention-days: 1
+
+  # Make this job the required check in branch protection: it fails if any job above failed.
+  report:
+    name: Report
+    needs: [quality, smoke, regression]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - if: needs.quality.result == 'success'
+        uses: actions/checkout@v7
+      - if: needs.quality.result == 'success'
+        uses: ./.github/actions/setup-playwright
+      - if: needs.quality.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: blob-*
+          path: all-blobs
+          merge-multiple: true
+      - name: Merge all results into one report
+        if: needs.quality.result == 'success'
+        run: |
+          npx playwright merge-reports --reporter=html,json all-blobs > results.json
+          node scripts/summary.js results.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && needs.quality.result == 'success' }}
+        with:
+          name: playwright-report
+          path: playwright-report
+          retention-days: 14
+      - name: Fail if any job failed
+        if: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: exit 1
